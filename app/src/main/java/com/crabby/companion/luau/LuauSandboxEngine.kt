@@ -117,6 +117,221 @@ class LuauSandboxEngine(
         val debugSnapshot: DebugSnapshot
     )
 
+    private inner class Evaluator(
+        private val breakpoints: Set<Int>,
+        private val stopAtFirstBreakpoint: Boolean,
+        val trace: MutableList<String>
+    ) {
+        var currentLine: Int = 1
+        var pausedAtBp: Boolean = false
+        var steps: Int = 0
+
+        fun evalExpr(e: Expr, env: Env): LuauVal {
+            if (++steps > maxSteps) throw ScriptRuntimeError(e.line, "Execution step limit ($maxSteps) exceeded (possible infinite loop).")
+            return when (e) {
+                is Expr.Literal -> e.value
+                is Expr.Var -> env.get(e.name)
+                is Expr.FuncExpr -> LuauVal.Closure(e.params, e.body, env)
+                is Expr.TableLit -> {
+                    val tbl = LuauVal.Table()
+                    var arrIdx = 1.0
+                    for ((kExpr, vExpr) in e.entries) {
+                        val v = evalExpr(vExpr, env)
+                        if (kExpr == null) {
+                            tbl.set(LuauVal.Num(arrIdx), v)
+                            arrIdx += 1.0
+                        } else {
+                            tbl.set(evalExpr(kExpr, env), v)
+                        }
+                    }
+                    tbl
+                }
+                is Expr.Unary -> {
+                    val v = evalExpr(e.operand, env)
+                    when (e.op) {
+                        "-" -> LuauVal.Num(-(v as? LuauVal.Num ?: throw ScriptRuntimeError(e.line, "Attempt to negate ${v.typeName()}")).v)
+                        "not" -> LuauVal.Bool(!v.isTruthy())
+                        "#" -> when (v) {
+                            is LuauVal.Str -> LuauVal.Num(v.v.length.toDouble())
+                            is LuauVal.Table -> LuauVal.Num(v.arrayLength().toDouble())
+                            else -> throw ScriptRuntimeError(e.line, "Attempt to get length of ${v.typeName()}")
+                        }
+                        else -> LuauVal.Nil
+                    }
+                }
+                is Expr.Binary -> {
+                    if (e.op == "and") {
+                        val l = evalExpr(e.left, env)
+                        return if (!l.isTruthy()) l else evalExpr(e.right, env)
+                    }
+                    if (e.op == "or") {
+                        val l = evalExpr(e.left, env)
+                        return if (l.isTruthy()) l else evalExpr(e.right, env)
+                    }
+                    val l = evalExpr(e.left, env)
+                    val r = evalExpr(e.right, env)
+                    when (e.op) {
+                        "+" -> LuauVal.Num(num(l, e.line) + num(r, e.line))
+                        "-" -> LuauVal.Num(num(l, e.line) - num(r, e.line))
+                        "*" -> LuauVal.Num(num(l, e.line) * num(r, e.line))
+                        "/" -> LuauVal.Num(num(l, e.line) / num(r, e.line))
+                        "//" -> LuauVal.Num(floor(num(l, e.line) / num(r, e.line)))
+                        "%" -> LuauVal.Num(num(l, e.line) % num(r, e.line))
+                        "^" -> LuauVal.Num(num(l, e.line).pow(num(r, e.line)))
+                        ".." -> LuauVal.Str(l.render() + r.render())
+                        "==" -> LuauVal.Bool(luauEquals(l, r))
+                        "~=" -> LuauVal.Bool(!luauEquals(l, r))
+                        "<" -> LuauVal.Bool(num(l, e.line) < num(r, e.line))
+                        "<=" -> LuauVal.Bool(num(l, e.line) <= num(r, e.line))
+                        ">" -> LuauVal.Bool(num(l, e.line) > num(r, e.line))
+                        ">=" -> LuauVal.Bool(num(l, e.line) >= num(r, e.line))
+                        else -> LuauVal.Nil
+                    }
+                }
+                is Expr.Index -> {
+                    val t = evalExpr(e.target, env)
+                    val k = evalExpr(e.key, env)
+                    when (t) {
+                        is LuauVal.Table -> t.get(k)
+                        else -> throw ScriptRuntimeError(e.line, "Attempt to index ${t.typeName()} with '${k.render()}'")
+                    }
+                }
+                is Expr.Call -> {
+                    val fn = evalExpr(e.callee, env)
+                    val evaluatedArgs = mutableListOf<LuauVal>()
+                    if (e.selfTarget != null) {
+                        evaluatedArgs.add(evalExpr(e.selfTarget, env))
+                    }
+                    e.args.forEach { evaluatedArgs.add(evalExpr(it, env)) }
+                    invokeCallable(fn, evaluatedArgs, e.line) { body, fnEnv -> execBlock(body, fnEnv) }
+                }
+            }
+        }
+
+        fun execBlock(stmts: List<Stmt>, env: Env) {
+            for (s in stmts) {
+                if (++steps > maxSteps) throw ScriptRuntimeError(s.line, "Execution step limit ($maxSteps) exceeded.")
+                currentLine = s.line
+                if (trace.size < 80) trace.add("Line ${s.line}: ${s.javaClass.simpleName}")
+                if (stopAtFirstBreakpoint && s.line in breakpoints) {
+                    pausedAtBp = true
+                    return
+                }
+                when (s) {
+                    is Stmt.LocalDecl -> {
+                        val vals = s.exprs.map { evalExpr(it, env) }
+                        s.names.forEachIndexed { idx, name ->
+                            env.define(name, vals.getOrElse(idx) { LuauVal.Nil })
+                        }
+                    }
+                    is Stmt.Assign -> {
+                        val v = evalExpr(s.value, env)
+                        when (val tgt = s.target) {
+                            is Expr.Var -> env.assign(tgt.name, v)
+                            is Expr.Index -> {
+                                val tbl = evalExpr(tgt.target, env) as? LuauVal.Table
+                                    ?: throw ScriptRuntimeError(s.line, "Attempt to assign field on non-table.")
+                                tbl.set(evalExpr(tgt.key, env), v)
+                            }
+                            else -> throw ScriptRuntimeError(s.line, "Invalid assignment target.")
+                        }
+                    }
+                    is Stmt.ExprStmt -> evalExpr(s.expr, env)
+                    is Stmt.IfStmt -> {
+                        var matched = false
+                        for ((cond, body) in s.branches) {
+                            if (evalExpr(cond, env).isTruthy()) {
+                                execBlock(body, Env(env))
+                                matched = true
+                                break
+                            }
+                        }
+                        if (!matched && s.elseBody.isNotEmpty()) {
+                            execBlock(s.elseBody, Env(env))
+                        }
+                    }
+                    is Stmt.WhileStmt -> {
+                        try {
+                            while (evalExpr(s.cond, env).isTruthy()) {
+                                execBlock(s.body, Env(env))
+                                if (pausedAtBp) return
+                            }
+                        } catch (_: BreakSignal) {}
+                    }
+                    is Stmt.RepeatStmt -> {
+                        try {
+                            do {
+                                val loopEnv = Env(env)
+                                execBlock(s.body, loopEnv)
+                                if (pausedAtBp) return
+                            } while (!evalExpr(s.cond, loopEnv).isTruthy())
+                        } catch (_: BreakSignal) {}
+                    }
+                    is Stmt.NumericFor -> {
+                        val startV = num(evalExpr(s.start, env), s.line)
+                        val endV = num(evalExpr(s.end, env), s.line)
+                        val stepV = s.step?.let { num(evalExpr(it, env), s.line) } ?: 1.0
+                        if (stepV == 0.0) throw ScriptRuntimeError(s.line, "'for' step cannot be 0.")
+                        var cur = startV
+                        try {
+                            while (if (stepV > 0) cur <= endV else cur >= endV) {
+                                val loopEnv = Env(env)
+                                loopEnv.define(s.varName, LuauVal.Num(cur))
+                                execBlock(s.body, loopEnv)
+                                if (pausedAtBp) return
+                                cur += stepV
+                            }
+                        } catch (_: BreakSignal) {}
+                    }
+                    is Stmt.GenericFor -> {
+                        val iterResult = evalExpr(s.iterExpr, env)
+                        val entries: List<Pair<LuauVal, LuauVal>> = when (iterResult) {
+                            is LuauVal.Table -> iterResult.map.entries.map { (k, v) ->
+                                val lk = when (k) {
+                                    is Double -> LuauVal.Num(k)
+                                    is String -> LuauVal.Str(k)
+                                    is Boolean -> LuauVal.Bool(k)
+                                    else -> LuauVal.Str(k.toString())
+                                }
+                                lk to v
+                            }
+                            else -> emptyList()
+                        }
+                        try {
+                            for ((k, v) in entries) {
+                                val loopEnv = Env(env)
+                                if (s.varNames.isNotEmpty()) loopEnv.define(s.varNames[0], k)
+                                if (s.varNames.size >= 2) loopEnv.define(s.varNames[1], v)
+                                execBlock(s.body, loopEnv)
+                                if (pausedAtBp) return
+                            }
+                        } catch (_: BreakSignal) {}
+                    }
+                    is Stmt.FuncDecl -> {
+                        val closure = LuauVal.Closure(s.params, s.body, env)
+                        if (s.isLocal) {
+                            env.define(s.namePath.first(), closure)
+                        } else if (s.namePath.size == 1) {
+                            env.assign(s.namePath.first(), closure)
+                        } else {
+                            var cur: LuauVal = env.get(s.namePath.first())
+                            for (i in 1 until s.namePath.lastIndex) {
+                                cur = (cur as? LuauVal.Table)?.get(LuauVal.Str(s.namePath[i])) ?: LuauVal.Nil
+                            }
+                            (cur as? LuauVal.Table)?.set(LuauVal.Str(s.namePath.last()), closure)
+                        }
+                    }
+                    is Stmt.ReturnStmt -> {
+                        val ret = s.values.firstOrNull()?.let { evalExpr(it, env) } ?: LuauVal.Nil
+                        throw ReturnSignal(ret)
+                    }
+                    is Stmt.BreakStmt -> throw BreakSignal()
+                }
+                if (pausedAtBp) return
+            }
+        }
+    }
+
     fun execute(
         source: String,
         breakpoints: Set<Int> = emptySet(),
@@ -126,12 +341,10 @@ class LuauSandboxEngine(
         val logs = mutableListOf<ConsoleEntry>()
         val trace = mutableListOf<String>()
         val timeFmt = SimpleDateFormat("HH:mm:ss", Locale.US)
-        fun now() = timeFmt.format(Date())
+        val nowProvider: () -> String = { timeFmt.format(Date()) }
 
-        val globalEnv = createGlobalEnv(logs, ::now)
-        var currentLine = 1
-        var pausedAtBp = false
-        var steps = 0
+        val globalEnv = createGlobalEnv(logs, nowProvider)
+        val evaluator = Evaluator(breakpoints, stopAtFirstBreakpoint, trace)
 
         fun collectVariables(env: Env): List<DebugVariable> {
             val out = mutableListOf<DebugVariable>()
@@ -154,229 +367,23 @@ class LuauSandboxEngine(
             }
             val parser = Parser(tokens)
             val statements = parser.parseBlock(emptySet())
-
-            fun evalExpr(e: Expr, env: Env): LuauVal {
-                if (++steps > maxSteps) throw ScriptRuntimeError(e.line, "Execution step limit ($maxSteps) exceeded (possible infinite loop).")
-                return when (e) {
-                    is Expr.Literal -> e.value
-                    is Expr.Var -> env.get(e.name)
-                    is Expr.FuncExpr -> LuauVal.Closure(e.params, e.body, env)
-                    is Expr.TableLit -> {
-                        val tbl = LuauVal.Table()
-                        var arrIdx = 1.0
-                        for ((kExpr, vExpr) in e.entries) {
-                            val v = evalExpr(vExpr, env)
-                            if (kExpr == null) {
-                                tbl.set(LuauVal.Num(arrIdx), v)
-                                arrIdx += 1.0
-                            } else {
-                                tbl.set(evalExpr(kExpr, env), v)
-                            }
-                        }
-                        tbl
-                    }
-                    is Expr.Unary -> {
-                        val v = evalExpr(e.operand, env)
-                        when (e.op) {
-                            "-" -> LuauVal.Num(-(v as? LuauVal.Num ?: throw ScriptRuntimeError(e.line, "Attempt to negate ${v.typeName()}")).v)
-                            "not" -> LuauVal.Bool(!v.isTruthy())
-                            "#" -> when (v) {
-                                is LuauVal.Str -> LuauVal.Num(v.v.length.toDouble())
-                                is LuauVal.Table -> LuauVal.Num(v.arrayLength().toDouble())
-                                else -> throw ScriptRuntimeError(e.line, "Attempt to get length of ${v.typeName()}")
-                            }
-                            else -> LuauVal.Nil
-                        }
-                    }
-                    is Expr.Binary -> {
-                        if (e.op == "and") {
-                            val l = evalExpr(e.left, env)
-                            return if (!l.isTruthy()) l else evalExpr(e.right, env)
-                        }
-                        if (e.op == "or") {
-                            val l = evalExpr(e.left, env)
-                            return if (l.isTruthy()) l else evalExpr(e.right, env)
-                        }
-                        val l = evalExpr(e.left, env)
-                        val r = evalExpr(e.right, env)
-                        when (e.op) {
-                            "+" -> LuauVal.Num(num(l, e.line) + num(r, e.line))
-                            "-" -> LuauVal.Num(num(l, e.line) - num(r, e.line))
-                            "*" -> LuauVal.Num(num(l, e.line) * num(r, e.line))
-                            "/" -> LuauVal.Num(num(l, e.line) / num(r, e.line))
-                            "//" -> LuauVal.Num(floor(num(l, e.line) / num(r, e.line)))
-                            "%" -> LuauVal.Num(num(l, e.line) % num(r, e.line))
-                            "^" -> LuauVal.Num(num(l, e.line).pow(num(r, e.line)))
-                            ".." -> LuauVal.Str(l.render() + r.render())
-                            "==" -> LuauVal.Bool(luauEquals(l, r))
-                            "~=" -> LuauVal.Bool(!luauEquals(l, r))
-                            "<" -> LuauVal.Bool(num(l, e.line) < num(r, e.line))
-                            "<=" -> LuauVal.Bool(num(l, e.line) <= num(r, e.line))
-                            ">" -> LuauVal.Bool(num(l, e.line) > num(r, e.line))
-                            ">=" -> LuauVal.Bool(num(l, e.line) >= num(r, e.line))
-                            else -> LuauVal.Nil
-                        }
-                    }
-                    is Expr.Index -> {
-                        val t = evalExpr(e.target, env)
-                        val k = evalExpr(e.key, env)
-                        when (t) {
-                            is LuauVal.Table -> t.get(k)
-                            else -> throw ScriptRuntimeError(e.line, "Attempt to index ${t.typeName()} with '${k.render()}'")
-                        }
-                    }
-                    is Expr.Call -> {
-                        val fn = evalExpr(e.callee, env)
-                        val evaluatedArgs = mutableListOf<LuauVal>()
-                        if (e.selfTarget != null) {
-                            evaluatedArgs.add(evalExpr(e.selfTarget, env))
-                        }
-                        e.args.forEach { evaluatedArgs.add(evalExpr(it, env)) }
-                        invokeCallable(fn, evaluatedArgs, e.line, ::execBlock)
-                    }
-                }
-            }
-
-            fun execBlock(stmts: List<Stmt>, env: Env) {
-                for (s in stmts) {
-                    if (++steps > maxSteps) throw ScriptRuntimeError(s.line, "Execution step limit ($maxSteps) exceeded.")
-                    currentLine = s.line
-                    if (trace.size < 80) trace.add("Line ${s.line}: ${s.javaClass.simpleName}")
-                    if (stopAtFirstBreakpoint && s.line in breakpoints) {
-                        pausedAtBp = true
-                        return
-                    }
-                    when (s) {
-                        is Stmt.LocalDecl -> {
-                            val vals = s.exprs.map { evalExpr(it, env) }
-                            s.names.forEachIndexed { idx, name ->
-                                env.define(name, vals.getOrElse(idx) { LuauVal.Nil })
-                            }
-                        }
-                        is Stmt.Assign -> {
-                            val v = evalExpr(s.value, env)
-                            when (val tgt = s.target) {
-                                is Expr.Var -> env.assign(tgt.name, v)
-                                is Expr.Index -> {
-                                    val tbl = evalExpr(tgt.target, env) as? LuauVal.Table
-                                        ?: throw ScriptRuntimeError(s.line, "Attempt to assign field on non-table.")
-                                    tbl.set(evalExpr(tgt.key, env), v)
-                                }
-                                else -> throw ScriptRuntimeError(s.line, "Invalid assignment target.")
-                            }
-                        }
-                        is Stmt.ExprStmt -> evalExpr(s.expr, env)
-                        is Stmt.IfStmt -> {
-                            var matched = false
-                            for ((cond, body) in s.branches) {
-                                if (evalExpr(cond, env).isTruthy()) {
-                                    execBlock(body, Env(env))
-                                    matched = true
-                                    break
-                                }
-                            }
-                            if (!matched && s.elseBody.isNotEmpty()) {
-                                execBlock(s.elseBody, Env(env))
-                            }
-                        }
-                        is Stmt.WhileStmt -> {
-                            try {
-                                while (evalExpr(s.cond, env).isTruthy()) {
-                                    execBlock(s.body, Env(env))
-                                    if (pausedAtBp) return
-                                }
-                            } catch (_: BreakSignal) {}
-                        }
-                        is Stmt.RepeatStmt -> {
-                            try {
-                                do {
-                                    val loopEnv = Env(env)
-                                    execBlock(s.body, loopEnv)
-                                    if (pausedAtBp) return
-                                } while (!evalExpr(s.cond, loopEnv).isTruthy())
-                            } catch (_: BreakSignal) {}
-                        }
-                        is Stmt.NumericFor -> {
-                            val startV = num(evalExpr(s.start, env), s.line)
-                            val endV = num(evalExpr(s.end, env), s.line)
-                            val stepV = s.step?.let { num(evalExpr(it, env), s.line) } ?: 1.0
-                            if (stepV == 0.0) throw ScriptRuntimeError(s.line, "'for' step cannot be 0.")
-                            var cur = startV
-                            try {
-                                while (if (stepV > 0) cur <= endV else cur >= endV) {
-                                    val loopEnv = Env(env)
-                                    loopEnv.define(s.varName, LuauVal.Num(cur))
-                                    execBlock(s.body, loopEnv)
-                                    if (pausedAtBp) return
-                                    cur += stepV
-                                }
-                            } catch (_: BreakSignal) {}
-                        }
-                        is Stmt.GenericFor -> {
-                            val iterResult = evalExpr(s.iterExpr, env)
-                            val entries: List<Pair<LuauVal, LuauVal>> = when (iterResult) {
-                                is LuauVal.Table -> iterResult.map.entries.map { (k, v) ->
-                                    val lk = when (k) {
-                                        is Double -> LuauVal.Num(k)
-                                        is String -> LuauVal.Str(k)
-                                        is Boolean -> LuauVal.Bool(k)
-                                        else -> LuauVal.Str(k.toString())
-                                    }
-                                    lk to v
-                                }
-                                else -> emptyList()
-                            }
-                            try {
-                                for ((k, v) in entries) {
-                                    val loopEnv = Env(env)
-                                    if (s.varNames.isNotEmpty()) loopEnv.define(s.varNames[0], k)
-                                    if (s.varNames.size >= 2) loopEnv.define(s.varNames[1], v)
-                                    execBlock(s.body, loopEnv)
-                                    if (pausedAtBp) return
-                                }
-                            } catch (_: BreakSignal) {}
-                        }
-                        is Stmt.FuncDecl -> {
-                            val closure = LuauVal.Closure(s.params, s.body, env)
-                            if (s.isLocal) {
-                                env.define(s.namePath.first(), closure)
-                            } else if (s.namePath.size == 1) {
-                                env.assign(s.namePath.first(), closure)
-                            } else {
-                                var cur: LuauVal = env.get(s.namePath.first())
-                                for (i in 1 until s.namePath.lastIndex) {
-                                    cur = (cur as? LuauVal.Table)?.get(LuauVal.Str(s.namePath[i])) ?: LuauVal.Nil
-                                }
-                                (cur as? LuauVal.Table)?.set(LuauVal.Str(s.namePath.last()), closure)
-                            }
-                        }
-                        is Stmt.ReturnStmt -> {
-                            val ret = s.values.firstOrNull()?.let { evalExpr(it, env) } ?: LuauVal.Nil
-                            throw ReturnSignal(ret)
-                        }
-                        is Stmt.BreakStmt -> throw BreakSignal()
-                    }
-                    if (pausedAtBp) return
-                }
-            }
-
             try {
-                execBlock(statements, globalEnv)
+                evaluator.execBlock(statements, globalEnv)
             } catch (_: ReturnSignal) {}
             true
         } catch (e: ScriptRuntimeError) {
-            logs.add(ConsoleEntry(level = ConsoleLevel.ERROR, message = "Line ${e.line}: ${e.message}", timestamp = now(), line = e.line))
+            logs.add(ConsoleEntry(level = ConsoleLevel.ERROR, message = "Line ${e.line}: ${e.message}", timestamp = nowProvider(), line = e.line))
             false
         } catch (e: Exception) {
-            logs.add(ConsoleEntry(level = ConsoleLevel.ERROR, message = e.message ?: "Runtime error", timestamp = now(), line = currentLine))
+            logs.add(ConsoleEntry(level = ConsoleLevel.ERROR, message = e.message ?: "Runtime error", timestamp = nowProvider(), line = evaluator.currentLine))
             false
         }
 
         val duration = (System.currentTimeMillis() - started).coerceAtLeast(1L)
-        if (succeeded && !pausedAtBp) {
-            logs.add(ConsoleEntry(level = ConsoleLevel.SYSTEM, message = "Finished in ${duration}ms ($steps ops)", timestamp = now()))
-        } else if (pausedAtBp) {
-            logs.add(ConsoleEntry(level = ConsoleLevel.SYSTEM, message = "Paused at breakpoint on line $currentLine", timestamp = now(), line = currentLine))
+        if (succeeded && !evaluator.pausedAtBp) {
+            logs.add(ConsoleEntry(level = ConsoleLevel.SYSTEM, message = "Finished in ${duration}ms (${evaluator.steps} ops)", timestamp = nowProvider()))
+        } else if (evaluator.pausedAtBp) {
+            logs.add(ConsoleEntry(level = ConsoleLevel.SYSTEM, message = "Paused at breakpoint on line ${evaluator.currentLine}", timestamp = nowProvider(), line = evaluator.currentLine))
         }
 
         return ExecutionResult(
@@ -384,11 +391,11 @@ class LuauSandboxEngine(
             durationMs = duration,
             succeeded = succeeded,
             debugSnapshot = DebugSnapshot(
-                currentLine = currentLine,
+                currentLine = evaluator.currentLine,
                 variables = collectVariables(globalEnv),
                 trace = trace,
-                isPausedAtBreakpoint = pausedAtBp,
-                isFinished = !pausedAtBp
+                isPausedAtBreakpoint = evaluator.pausedAtBp,
+                isFinished = !evaluator.pausedAtBp
             )
         )
     }

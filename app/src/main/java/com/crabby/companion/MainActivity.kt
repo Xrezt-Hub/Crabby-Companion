@@ -84,11 +84,11 @@ private fun CrabbyRoot(vm: CrabbyViewModel = viewModel()) {
         }
     }
 
-    fun launchImport() {
+    val launchImport: () -> Unit = {
         importLauncher.launch(arrayOf("text/*", "application/octet-stream", "*/*"))
     }
 
-    fun launchExport(suggestedName: String, content: String) {
+    val launchExport: (String, String) -> Unit = { suggestedName, content ->
         pendingExportContent = content
         val finalName = if (suggestedName.endsWith(".lua") || suggestedName.endsWith(".luau")) suggestedName else "$suggestedName.luau"
         exportLauncher.launch(finalName)
@@ -166,7 +166,7 @@ private fun CrabbyRoot(vm: CrabbyViewModel = viewModel()) {
                                     onRemoveGameShortcut = vm::removeGameShortcut,
                                     onOpenScript = vm::openScriptInEditor,
                                     onNewScript = { vm.createNewTab() },
-                                    onImportLua = ::launchImport,
+                                    onImportLua = launchImport,
                                     onRunSandbox = { vm.runActiveScriptInSandbox(stopAtBreakpoints = false, switchToDevTools = true) },
                                     onNavigate = vm::navigateTo,
                                     onCheckUpdates = vm::checkForUpdates
@@ -184,8 +184,8 @@ private fun CrabbyRoot(vm: CrabbyViewModel = viewModel()) {
                                     onSave = vm::saveActiveTabToLibrary,
                                     onOpenSavedScript = vm::openScriptInEditor,
                                     onDeleteSavedScript = vm::deleteSavedScript,
-                                    onImportLua = ::launchImport,
-                                    onExportLua = ::launchExport,
+                                    onImportLua = launchImport,
+                                    onExportLua = launchExport,
                                     onRunInSandbox = { vm.runActiveScriptInSandbox(stopAtBreakpoints = false, switchToDevTools = true) },
                                     onClearJumpLine = vm::clearJumpToLine,
                                     onShowToast = vm::showToast
@@ -194,8 +194,8 @@ private fun CrabbyRoot(vm: CrabbyViewModel = viewModel()) {
                                     state = state,
                                     onToggleFavorite = vm::toggleHubFavorite,
                                     onOpenInEditor = vm::openHubScriptInEditor,
-                                    onImportLua = ::launchImport,
-                                    onExportLua = ::launchExport,
+                                    onImportLua = launchImport,
+                                    onExportLua = launchExport,
                                     onShowToast = vm::showToast
                                 )
                                 AppDestination.DEVTOOLS -> DevToolsScreen(
