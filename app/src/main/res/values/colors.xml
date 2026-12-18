@@ -1,0 +1,6 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <color name="crabby_bg">#0E0D14</color>
+    <color name="crabby_surface">#161522</color>
+    <color name="crabby_primary">#8B6EFF</color>
+</resources>
